@@ -10,17 +10,23 @@ for more detail.
 from __future__ import annotations
 
 import abc
+import base64
+import binascii
 import collections
 import email
 import functools
+import hashlib
+import hmac
 import itertools
 import operator
 import os
 import pathlib
 import posixpath
 import re
+import stat
 import sys
 import textwrap
+import threading
 import types
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
@@ -42,11 +48,13 @@ from ._typing import md_none
 from .compat import py39, py311
 
 __all__ = [
+    'AuditReport',
     'Distribution',
     'DistributionFinder',
     'PackageMetadata',
     'PackageNotFoundError',
     'SimplePath',
+    'audit_install',
     'distribution',
     'distributions',
     'entry_points',
@@ -372,7 +380,7 @@ class PackagePath(pathlib.PurePosixPath):
     """A reference to a path in a package"""
 
     hash: FileHash | None
-    size: int
+    size: int | None
     dist: Distribution
 
     def read_text(self, encoding: str = 'utf-8') -> str:
@@ -1110,13 +1118,38 @@ def entry_points(**params) -> EntryPoints:
     return EntryPoints(eps).select(**params)
 
 
-def files(distribution_name: str) -> list[PackagePath] | None:
+def files(
+    distribution_name: str, audit: AuditReport | None = None
+) -> list[PackagePath] | None:
     """Return a list of files for the named package.
 
     :param distribution_name: The name of the distribution package to query.
+    :param audit: An :class:`AuditReport` from :func:`audit_install`. When
+        provided, only the paths whose audit status for this distribution is
+        ``verified`` are returned, without reading the file system.
     :return: List of files composing the distribution.
     """
-    return distribution(distribution_name).files
+    if audit is None:
+        return distribution(distribution_name).files
+    return _audited_files(audit, distribution_name)
+
+
+def _audited_files(audit: AuditReport, distribution_name: str) -> list[PackagePath]:
+    name = audit.resolve_name(distribution_name)
+    if name is None:
+        raise PackageNotFoundError(distribution_name)
+    # A PathDistribution anchored at the audited metadata directory lets the
+    # returned PackagePath objects locate their files if the caller asks;
+    # constructing it performs no file system access.
+    dist = PathDistribution(audit.info_dir(name))
+    result = []
+    for record_path, digest in audit.verified_entries(name):
+        package_path = PackagePath(record_path)
+        package_path.hash = FileHash(digest)
+        package_path.size = None
+        package_path.dist = dist
+        result.append(package_path)
+    return result
 
 
 def requires(distribution_name: str) -> list[str] | None:
@@ -1129,7 +1162,9 @@ def requires(distribution_name: str) -> list[str] | None:
     return distribution(distribution_name).requires
 
 
-def packages_distributions() -> Mapping[str, list[str]]:
+def packages_distributions(
+    audit: AuditReport | None = None,
+) -> Mapping[str, list[str]]:
     """
     Return a mapping of top-level packages to their
     distributions.
@@ -1138,12 +1173,33 @@ def packages_distributions() -> Mapping[str, list[str]]:
     >>> pkgs = packages_distributions()
     >>> all(isinstance(dist, collections.abc.Sequence) for dist in pkgs.values())
     True
+
+    Pass an :class:`AuditReport` from :func:`audit_install` to infer the
+    mapping solely from the ``verified`` ``PackagePath`` entries of the
+    audited manifests. No file system access is performed in that mode.
     """
+    if audit is not None:
+        return _packages_distributions_from_audit(audit)
     pkg_to_dist = collections.defaultdict(list)
     for dist in distributions():
         for pkg in _top_level_declared(dist) or _top_level_inferred(dist):
             pkg_to_dist[pkg].append(md_none(dist.metadata)['Name'])
     return dict(pkg_to_dist)
+
+
+def _packages_distributions_from_audit(
+    audit: AuditReport,
+) -> dict[str, list[str]]:
+    pkg_to_dist = collections.defaultdict(set)
+    for name in audit.names():
+        for package_path in _audited_files(audit, name):
+            top_level = _get_toplevel_name(package_path)
+            if '.' not in top_level:
+                pkg_to_dist[top_level].add(name)
+    return {
+        top_level: sorted(dist_names)
+        for top_level, dist_names in sorted(pkg_to_dist.items())
+    }
 
 
 def _top_level_declared(dist):
@@ -1189,3 +1245,367 @@ def _top_level_inferred(dist):
         return '.' not in name
 
     return filter(importable_name, opt_names)
+
+
+# ---------------------------------------------------------------------------
+# Read-only auditing of mixed install directories
+# ---------------------------------------------------------------------------
+
+AUDIT_STATUS_UNSAFE = 'unsafe'
+"""Path traverses a symlink, or exists but is not a regular file."""
+
+AUDIT_STATUS_MISSING = 'missing'
+"""The claimed path cannot be found."""
+
+AUDIT_STATUS_UNVERIFIED = 'unverified'
+"""The RECORD row carries no digest, so the content cannot be checked."""
+
+AUDIT_STATUS_MISMATCH = 'mismatch'
+"""The RECORD digest does not match the file content."""
+
+AUDIT_STATUS_VERIFIED = 'verified'
+"""Exactly one manifest's digest matches the current content."""
+
+AUDIT_STATUS_CONFLICT = 'conflict'
+"""Two or more manifests' digests match the same path."""
+
+_DIST_INFO_SUFFIX = '.dist-info'
+_SHA256_DIGEST_PREFIX = 'sha256='
+_DIGEST_PATTERN = re.compile(r'sha256=([A-Za-z0-9_-]+)\Z')
+
+
+def _validate_record_path(record_path: Any) -> str:
+    """Validate a RECORD path as a relative POSIX path without tricky segments."""
+    if not isinstance(record_path, str) or not record_path:
+        raise ValueError(
+            f'Invalid RECORD path {record_path!r}: expected a non-empty '
+            'relative POSIX path'
+        )
+    if '\x00' in record_path:
+        raise ValueError(f'Invalid RECORD path {record_path!r}: NUL byte')
+    for segment in record_path.split('/'):
+        if segment == '' or segment == '.' or segment == '..':
+            raise ValueError(
+                f'Invalid RECORD path {record_path!r}: paths must be relative '
+                'POSIX paths with no empty segments, "." or ".."'
+            )
+    return record_path
+
+
+def _validate_record_digest(digest: Any) -> str:
+    """Validate the RECORD digest column.
+
+    The column is either empty or ``sha256=`` followed by unpadded
+    URL-safe Base64. Return the Base64 payload when valid.
+    """
+    if digest == '':
+        return ''
+    if not isinstance(digest, str):
+        raise ValueError(f'Invalid RECORD digest {digest!r}: expected a string')
+    match = _DIGEST_PATTERN.fullmatch(digest)
+    if match is None:
+        raise ValueError(
+            f'Invalid RECORD digest {digest!r}: expected an empty column or '
+            '"sha256=" followed by unpadded URL-safe Base64'
+        )
+    payload = match.group(1)
+    if len(payload) % 4 == 1:
+        raise ValueError(f'Invalid RECORD digest {digest!r}: malformed Base64')
+    try:
+        base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4))
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(
+            f'Invalid RECORD digest {digest!r}: not valid unpadded '
+            f'URL-safe Base64 ({exc})'
+        ) from exc
+    return payload
+
+
+def _sha256_digest_payload(data: bytes) -> str:
+    return (
+        base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+        .rstrip(b'=')
+        .decode('ascii')
+    )
+
+
+def _classify_audit_claim(root: pathlib.Path, record_path: str, digest: str) -> str:
+    """Determine the individual status of one ``(path, distribution)`` claim.
+
+    The filesystem is inspected with ``lstat`` component by component so
+    that a symlink anywhere along the path is reported as ``unsafe`` rather
+    than followed.
+    """
+    location = root
+    segments = record_path.split('/')
+    info = None
+    for index, segment in enumerate(segments):
+        location = location / segment
+        try:
+            info = os.lstat(location)
+        except FileNotFoundError:
+            return AUDIT_STATUS_MISSING
+        except OSError:
+            return AUDIT_STATUS_UNSAFE
+        mode = info.st_mode
+        if stat.S_ISLNK(mode):
+            return AUDIT_STATUS_UNSAFE
+        if index < len(segments) - 1 and not stat.S_ISDIR(mode):
+            # An intermediate component is a regular file or another
+            # non-directory, so the remainder cannot be traversed.
+            return AUDIT_STATUS_UNSAFE
+    if info is None or not stat.S_ISREG(info.st_mode):
+        return AUDIT_STATUS_UNSAFE
+    if not digest:
+        return AUDIT_STATUS_UNVERIFIED
+    try:
+        data = location.read_bytes()
+    except OSError:
+        return AUDIT_STATUS_UNSAFE
+    expected = _sha256_digest_payload(data)
+    recorded = digest[len(_SHA256_DIGEST_PREFIX) :]
+    if hmac.compare_digest(expected, recorded):
+        return AUDIT_STATUS_VERIFIED
+    return AUDIT_STATUS_MISMATCH
+
+
+def _aggregate_audit_statuses(statuses: Mapping[str, str]) -> dict[str, str]:
+    """Apply the verified/conflict rule for one path across manifests."""
+    matching = [
+        name for name, status in statuses.items() if status == AUDIT_STATUS_VERIFIED
+    ]
+    if len(matching) > 1:
+        return {
+            name: (AUDIT_STATUS_CONFLICT if status == AUDIT_STATUS_VERIFIED else status)
+            for name, status in statuses.items()
+        }
+    return dict(statuses)
+
+
+class _AuditManifest:
+    """A single audited ``.dist-info`` directory and its RECORD snapshot."""
+
+    __slots__ = ('name', 'info_dir', 'directory', 'entries', 'digests')
+
+    def __init__(
+        self,
+        name: str,
+        info_dir: pathlib.Path,
+        directory: str,
+        entries: list[tuple[str, str]],
+    ) -> None:
+        self.name = name
+        self.info_dir = info_dir
+        self.directory = directory
+        # Ordered (path, full digest column) pairs from the first RECORD read.
+        self.entries = entries
+        self.digests = dict(entries)
+
+
+class AuditReport:
+    """The result of :func:`audit_install`.
+
+    The report keeps the RECORD manifests captured during the initial audit
+    (the "first manifest") and the current verification status of every
+    claim. :meth:`claims` returns an independent snapshot; :meth:`recheck`
+    re-verifies named paths against the current file contents and commits
+    the whole batch atomically.
+    """
+
+    def __init__(
+        self,
+        root: str | os.PathLike[str],
+        manifests: list[_AuditManifest],
+        claims: dict[str, dict[str, str]],
+    ) -> None:
+        self._root = pathlib.Path(root)
+        self._manifests = manifests
+        self._by_name = {manifest.name: manifest for manifest in manifests}
+        self._claims = claims
+        self._lock = threading.RLock()
+
+    @property
+    def root(self) -> pathlib.Path:
+        """The audited install directory."""
+        return self._root
+
+    def names(self) -> tuple[str, ...]:
+        """Return the distinct distribution names (METADATA ``Name``)."""
+        return tuple(manifest.name for manifest in self._manifests)
+
+    def resolve_name(self, name: str) -> str | None:
+        """Resolve a caller-supplied name to an audited METADATA name.
+
+        Exact matches win; otherwise PEP 503-style normalization is tried
+        (the same normalization used by distribution discovery).
+        """
+        if name in self._by_name:
+            return name
+        prepared = Prepared(name)
+        if not prepared.normalized:
+            return None
+        matches = [
+            manifest.name
+            for manifest in self._manifests
+            if Prepared.normalize(manifest.name) == prepared.normalized
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    def info_dir(self, name: str) -> pathlib.Path:
+        """Return the ``.dist-info`` directory for the given report name."""
+        return self._by_name[name].info_dir
+
+    def claims(self) -> dict[str, dict[str, str]]:
+        """Return a fresh ``{path: {distribution_name: status}}`` mapping.
+
+        The returned mapping and its nested dictionaries are copies; later
+        :meth:`recheck` calls never mutate values already returned.
+        """
+        with self._lock:
+            return {
+                record_path: dict(statuses)
+                for record_path, statuses in self._claims.items()
+            }
+
+    def verified_entries(self, name: str) -> list[tuple[str, str]]:
+        """Return ordered ``(path, digest)`` pairs currently ``verified``.
+
+        Only entries belonging to ``name`` whose status is exactly
+        ``verified`` are returned; ``conflict`` entries are excluded.
+        """
+        with self._lock:
+            manifest = self._by_name[name]
+            return [
+                (record_path, digest)
+                for record_path, digest in manifest.entries
+                if self._claims.get(record_path, {}).get(name) == AUDIT_STATUS_VERIFIED
+            ]
+
+    def recheck(self, *paths: str) -> None:
+        """Re-verify the named paths using the captured first manifests.
+
+        Only the current contents of the named files are read; RECORD and
+        METADATA are not re-read. Every named path must be known to the
+        report and at least one path must be supplied. On any validation
+        error ``ValueError`` is raised and the report is left unchanged.
+        All status updates for the batch are committed together under a
+        lock, so concurrent rechecks are serialized in a linearizable order.
+        """
+        if not paths:
+            raise ValueError('recheck requires at least one path')
+        unknown = [
+            path
+            for path in paths
+            if not isinstance(path, str) or path not in self._claims
+        ]
+        if unknown:
+            raise ValueError(f'recheck received unknown path(s): {unknown!r}')
+        with self._lock:
+            updates: dict[str, dict[str, str]] = {}
+            for record_path in paths:
+                statuses: dict[str, str] = {}
+                for manifest in self._manifests:
+                    if record_path not in manifest.digests:
+                        continue
+                    statuses[manifest.name] = _classify_audit_claim(
+                        self._root,
+                        record_path,
+                        manifest.digests[record_path],
+                    )
+                updates[record_path] = _aggregate_audit_statuses(statuses)
+            self._claims.update(updates)
+
+
+def _read_audit_dist_name(metadata_file: pathlib.Path, directory: str) -> str:
+    try:
+        text = metadata_file.read_text(encoding='utf-8')
+    except OSError as exc:
+        raise ValueError(f'Cannot read METADATA in {directory!r}: {exc}') from exc
+    name = email.message_from_string(text)['Name']
+    if name is None:
+        raise ValueError(f'METADATA in {directory!r} is missing a Name header')
+    name = name.strip()
+    if not name:
+        raise ValueError(f'METADATA in {directory!r} has an empty Name')
+    return name
+
+
+def _read_audit_record(
+    record_file: pathlib.Path, directory: str
+) -> list[tuple[str, str]]:
+    import csv
+
+    try:
+        text = record_file.read_text(encoding='utf-8')
+    except OSError as exc:
+        raise ValueError(f'Cannot read RECORD in {directory!r}: {exc}') from exc
+    entries: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for row in csv.reader(text.splitlines()):
+        if not row:
+            continue
+        record_path = row[0]
+        digest = row[1] if len(row) > 1 else ''
+        _validate_record_path(record_path)
+        _validate_record_digest(digest)
+        if record_path in seen:
+            raise ValueError(
+                f'Duplicate path {record_path!r} in RECORD of {directory!r}: '
+                'paths within a manifest must not repeat'
+            )
+        seen.add(record_path)
+        entries.append((record_path, digest))
+    return entries
+
+
+def _initial_audit_claims(
+    root: pathlib.Path, manifests: list[_AuditManifest]
+) -> dict[str, dict[str, str]]:
+    individual: dict[str, dict[str, str]] = {}
+    for manifest in manifests:
+        for record_path, digest in manifest.entries:
+            status = _classify_audit_claim(root, record_path, digest)
+            individual.setdefault(record_path, {})[manifest.name] = status
+    return {
+        record_path: _aggregate_audit_statuses(statuses)
+        for record_path, statuses in individual.items()
+    }
+
+
+def audit_install(root: str | os.PathLike[str]) -> AuditReport:
+    """Read-only audit of an installed-directory root.
+
+    Only ``.dist-info`` directories directly under ``root`` that contain a
+    ``RECORD`` file are considered. The distribution name is taken from
+    each ``METADATA`` ``Name`` header and names must be distinct. Each
+    RECORD is validated: paths must be relative POSIX paths without empty
+    segments, ``.`` or ``..``; paths must be unique within the manifest;
+    and the digest column must be empty or ``sha256=`` plus unpadded
+    URL-safe Base64. Any violating manifest raises :class:`ValueError`.
+
+    The returned :class:`AuditReport` holds the first-read manifests and
+    the initial claims. Use :meth:`AuditReport.claims` for the status
+    mapping and :meth:`AuditReport.recheck` to re-verify named paths after
+    files change.
+    """
+    root_path = pathlib.Path(root)
+    manifests: list[_AuditManifest] = []
+    names: dict[str, str] = {}
+    for child in sorted(os.listdir(root_path)):
+        if not child.endswith(_DIST_INFO_SUFFIX):
+            continue
+        info_dir = root_path / child
+        record_file = info_dir / 'RECORD'
+        if not os.path.isdir(info_dir) or not os.path.isfile(record_file):
+            continue
+        name = _read_audit_dist_name(info_dir / 'METADATA', child)
+        if name in names:
+            raise ValueError(
+                f'Duplicate distribution name {name!r} from {names[name]!r} '
+                f'and {child!r}; METADATA Name values must be distinct'
+            )
+        names[name] = child
+        entries = _read_audit_record(record_file, child)
+        manifests.append(_AuditManifest(name, info_dir, child, entries))
+    claims = _initial_audit_claims(root_path, manifests)
+    return AuditReport(root_path, manifests, claims)
