@@ -51,8 +51,11 @@ __all__ = [
     'AuditReport',
     'Distribution',
     'DistributionFinder',
+    'EntryPoint',
+    'EntryPoints',
     'PackageMetadata',
     'PackageNotFoundError',
+    'PluginRoster',
     'SimplePath',
     'audit_install',
     'distribution',
@@ -64,6 +67,12 @@ __all__ = [
     'requires',
     'version',
 ]
+
+ROSTER_STATUS_READY = 'ready'
+"""Exactly one declaration exists for the entry-point name in the group."""
+
+ROSTER_STATUS_CONFLICT = 'conflict'
+"""Two or more declarations exist for the entry-point name in the group."""
 
 
 class PackageNotFoundError(ModuleNotFoundError):
@@ -225,7 +234,18 @@ class EntryPoint:
         """Load the entry point from its definition. If only a module
         is indicated by the value, return that module. Otherwise,
         return the named object.
+
+        Entry points issued by a :class:`PluginRoster` carry an admission
+        guard. Before any plugin module is imported the guard checks that
+        this object's declaration is still the unique, unchanged one in the
+        current roster table; otherwise :class:`RuntimeError` is raised and
+        the plugin is never touched. A load that has already been admitted
+        runs to completion even if a concurrent ``reload()`` swaps the
+        table while the import is in progress.
         """
+        guard = vars(self).get('_roster_guard')
+        if guard is not None:
+            guard.admit()
         module = import_module(self.module)
         attrs = filter(None, (self.attr or '').split('.'))
         return functools.reduce(getattr, attrs, module)
@@ -374,6 +394,321 @@ class EntryPoints(tuple):
             EntryPoint(name=item.value.name, value=item.value.value, group=item.name)
             for item in Sectioned.section_pairs(text or '')
         )
+
+
+# ---------------------------------------------------------------------------
+# Plugin rosters: a reloadable, bounded view of one entry-point group
+# ---------------------------------------------------------------------------
+
+_ROSTER_DIST_INFO_SUFFIX = '.dist-info'
+
+
+class _RosterToken:
+    """Identity of one continuous lineage of a ready roster declaration.
+
+    A token is carried from one committed table to the next only while the
+    named entry stays unique (exactly one declaration) and its provenance --
+    the absolute metadata-directory path, the distribution version and the
+    declared value -- is unchanged. Any failed continuity ends the lineage
+    forever: entry-point objects issued before the break keep their old
+    token and are rejected by ``EntryPoint.load`` even if an identical
+    declaration reappears in a later table.
+    """
+
+    __slots__ = ()
+
+
+class _RosterClaim:
+    """One declaration of an entry-point name found while scanning."""
+
+    __slots__ = ('info_dir', 'name', 'token', 'value', 'version')
+
+    def __init__(
+        self, *, name: str, value: str, info_dir: pathlib.Path, version: str | None
+    ):
+        self.name = name
+        self.value = value
+        self.info_dir = info_dir
+        self.version = version
+        self.token = _RosterToken()
+
+    def same_provenance(self, other: _RosterClaim) -> bool:
+        """Whether two declarations describe the same installed artifact."""
+        return (
+            self.info_dir == other.info_dir
+            and self.version == other.version
+            and self.value == other.value
+        )
+
+
+class _RosterState:
+    """An immutable, fully scanned roster table for one group."""
+
+    __slots__ = ('declarations', 'group', 'paths', 'status')
+
+    def __init__(
+        self,
+        group: str,
+        paths: tuple[pathlib.Path, ...],
+        declarations: dict[str, list[_RosterClaim]],
+    ) -> None:
+        self.group = group
+        self.paths = paths
+        self.declarations = declarations
+        self.status: dict[str, str] = {
+            name: (ROSTER_STATUS_READY if len(claims) == 1 else ROSTER_STATUS_CONFLICT)
+            for name, claims in declarations.items()
+        }
+
+
+class _RosterEntryGuard:
+    """Per-``EntryPoint`` admission handle bound to one roster lineage."""
+
+    __slots__ = ('roster', 'name', 'token')
+
+    def __init__(self, roster: PluginRoster, claim: _RosterClaim) -> None:
+        self.roster = roster
+        self.name = claim.name
+        self.token = claim.token
+
+    def admit(self) -> None:
+        """Serialize this load admission against roster reloads and queries."""
+        self.roster._admit_guard(self)
+
+
+def _read_roster_dist_version(info_dir: pathlib.Path, directory: str) -> str | None:
+    """Read the ``Version`` header of a ``.dist-info`` directory.
+
+    The version is part of the provenance compared across reloads. A missing
+    ``METADATA`` or ``Version`` header is reported as ``None`` rather than
+    failing the scan: the entry-point declarations are the roster's required
+    input. An unreadable metadata file is a read error and raises
+    :class:`ValueError`.
+    """
+    metadata_file = info_dir / 'METADATA'
+    try:
+        text = metadata_file.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f'Cannot read METADATA in {directory!r}: {exc}') from exc
+    version = email.message_from_string(text)['Version']
+    if version is None:
+        return None
+    version = version.strip()
+    return version or None
+
+
+class PluginRoster:
+    """A reloadable roster of the entry points in one group on fixed paths.
+
+    ``PluginRoster(paths, *, group)`` reads the roster once at construction:
+    ``paths`` is a non-empty sequence of directories, resolved to pairwise
+    distinct absolute paths. Each directory's direct ``*.dist-info``
+    children are scanned for ``entry_points.txt`` using the same entry-point
+    syntax as :func:`entry_points`. Declarations belonging to ``group`` are
+    counted by entry name:
+
+    - exactly one declaration records the name as ``ready``;
+    - two or more declarations record it as ``conflict`` -- duplicates count
+      even when the distribution and the declared value are identical.
+
+    :meth:`status` returns an independent ``{name: 'ready' | 'conflict'}``
+    mapping. :meth:`reload` re-reads the same group from the same resolved
+    directories and atomically swaps the table; a failed reload raises
+    :class:`ValueError` and leaves the previous table and the validity of
+    every previously issued entry point intact.
+
+    Only ``ready`` names are exposed through ``entry_points(roster=...)``.
+    After a successful swap, an old :class:`EntryPoint` remains loadable only
+    when its name is still uniquely declared and its metadata-directory
+    absolute path, distribution version and declared value are all
+    unchanged; every other old object is invalidated immediately and stays
+    invalid even if the same declaration returns later.
+
+    Construction, reload, status queries and entry-point queries never
+    import a plugin. Reloads, queries and ``EntryPoint.load`` admissions are
+    serialized by one lock so they have a linearizable real-time order; a
+    load already admitted runs without holding the lock and a reload never
+    waits for plugin execution.
+    """
+
+    def __init__(self, paths: Iterable[str | os.PathLike[str]], *, group: str) -> None:
+        if not isinstance(group, str):
+            raise TypeError('group must be a string')
+        self._group = group
+        self._paths = self._resolve_paths(paths)
+        self._lock = threading.RLock()
+        self._state = self._scan()
+
+    @property
+    def group(self) -> str:
+        """The entry-point group this roster is bound to."""
+        return self._group
+
+    @property
+    def paths(self) -> tuple[pathlib.Path, ...]:
+        """The pairwise distinct resolved absolute directories scanned."""
+        return self._paths
+
+    @staticmethod
+    def _resolve_paths(
+        paths: Iterable[str | os.PathLike[str]],
+    ) -> tuple[pathlib.Path, ...]:
+        if isinstance(paths, (str, bytes, os.PathLike)) or not isinstance(
+            paths, Iterable
+        ):
+            raise ValueError('paths must be a non-empty sequence of directories')
+        try:
+            raw_paths = list(paths)
+        except TypeError as exc:
+            raise ValueError('paths must be a sequence of directories') from exc
+        if not raw_paths:
+            raise ValueError('paths must contain at least one directory')
+        resolved: list[pathlib.Path] = []
+        seen: set[pathlib.Path] = set()
+        for raw in raw_paths:
+            if not isinstance(raw, (str, os.PathLike)) or isinstance(raw, bytes):
+                raise ValueError(
+                    f'Invalid roster path {raw!r}: expected a directory path'
+                )
+            directory = pathlib.Path(raw)
+            if not directory.is_dir():
+                raise ValueError(f'Roster path is not an existing directory: {raw!r}')
+            absolute = directory.resolve()
+            if absolute in seen:
+                raise ValueError(
+                    f'Roster paths must be distinct after resolution; '
+                    f'{raw!r} resolves to {absolute}'
+                )
+            seen.add(absolute)
+            resolved.append(absolute)
+        return tuple(resolved)
+
+    def _scan(self) -> _RosterState:
+        """Scan the fixed directories into a fresh, unpublished state."""
+        declarations: dict[str, list[_RosterClaim]] = {}
+        for root in self._paths:
+            for claim in self._scan_root(root):
+                declarations.setdefault(claim.name, []).append(claim)
+        return _RosterState(self._group, self._paths, declarations)
+
+    def _scan_root(self, root: pathlib.Path) -> list[_RosterClaim]:
+        try:
+            children = os.listdir(root)
+        except OSError as exc:
+            raise ValueError(f'Cannot list roster directory {root}: {exc}') from exc
+        claims: list[_RosterClaim] = []
+        # Sorting makes declaration order deterministic across filesystems.
+        for child in sorted(children):
+            if not child.endswith(_ROSTER_DIST_INFO_SUFFIX):
+                continue
+            info_dir = root / child
+            if not info_dir.is_dir():
+                continue
+            claims.extend(self._scan_dist_info(info_dir, child))
+        return claims
+
+    def _scan_dist_info(
+        self, info_dir: pathlib.Path, directory: str
+    ) -> list[_RosterClaim]:
+        entries_file = info_dir / 'entry_points.txt'
+        try:
+            text = entries_file.read_text(encoding='utf-8')
+        except FileNotFoundError:
+            # A .dist-info without entry_points.txt declares nothing.
+            return []
+        except OSError as exc:
+            raise ValueError(f'Cannot read {entries_file}: {exc}') from exc
+        version = _read_roster_dist_version(info_dir, directory)
+        # Reuse the exact historical parser and its syntax validation. Force
+        # consumption so every declaration (including those in other
+        # sections) is parsed; normalize parser failures to ValueError.
+        try:
+            parsed_entries = list(EntryPoints._from_text(text))
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f'Cannot parse entry_points.txt in {directory!r}: {exc}'
+            ) from exc
+        info_path = info_dir.resolve()
+        return [
+            _RosterClaim(
+                name=ep.name,
+                value=ep.value,
+                info_dir=info_path,
+                version=version,
+            )
+            for ep in parsed_entries
+            if ep.group == self._group
+        ]
+
+    def status(self) -> dict[str, str]:
+        """Return an independent ``{entry name: 'ready' | 'conflict'}`` dict."""
+        with self._lock:
+            return dict(self._state.status)
+
+    def reload(self) -> None:
+        """Re-read the same group from the same resolved directories.
+
+        The new table is fully scanned before the committed table is touched.
+        If scanning or parsing fails, :class:`ValueError` propagates and the
+        previous roster table -- and therefore the validity of entry-point
+        objects already handed out -- remains in force.
+        """
+        new_state = self._scan()
+        with self._lock:
+            self._commit(new_state)
+
+    def _commit(self, new_state: _RosterState) -> None:
+        """Atomically publish ``new_state`` and continue carried lineages."""
+        old_state = self._state
+        old_ready = {
+            name: claims[0]
+            for name, claims in old_state.declarations.items()
+            if len(claims) == 1
+        }
+        for name, claims in new_state.declarations.items():
+            if len(claims) != 1:
+                # Conflict names have no current admission token.
+                continue
+            new_claim = claims[0]
+            old_claim = old_ready.get(name)
+            if old_claim is not None and old_claim.same_provenance(new_claim):
+                # Keep the old lineage token so previously issued objects
+                # for this unchanged declaration remain admissible.
+                new_claim.token = old_claim.token
+            # Otherwise the fresh token breaks every old object's lineage.
+        self._state = new_state
+
+    def _admit_guard(self, guard: _RosterEntryGuard) -> None:
+        """Linearizable load-admission decision for one entry-point object."""
+        with self._lock:
+            claims = self._state.declarations.get(guard.name)
+            current = claims[0] if claims is not None and len(claims) == 1 else None
+            if current is None or current.token is not guard.token:
+                raise RuntimeError(
+                    f'Entry point {guard.name!r} in group {self._group!r} '
+                    'is no longer a unique, unchanged declaration in the '
+                    'current plugin roster'
+                )
+
+    def _entry_points(self, **filters: Any) -> EntryPoints:
+        """Build guarded EntryPoints for the ready names, then filter as usual."""
+        with self._lock:
+            state = self._state
+            eps: list[EntryPoint] = []
+            for name, claims in state.declarations.items():
+                if len(claims) != 1:
+                    # Conflict names are never exposed as ready entry points.
+                    continue
+                claim = claims[0]
+                ep = EntryPoint(name=claim.name, value=claim.value, group=state.group)
+                # Attach a located distribution for metadata consumers; this
+                # performs no import and no additional scan.
+                ep._for(PathDistribution(claim.info_dir))
+                vars(ep).update(_roster_guard=_RosterEntryGuard(self, claim))
+                eps.append(ep)
+        return EntryPoints(eps).select(**filters)
 
 
 class PackagePath(pathlib.PurePosixPath):
@@ -644,8 +979,7 @@ class Distribution(metaclass=abc.ABCMeta):
             return
 
         paths = (
-            py311
-            .relative_fix((subdir / name).resolve())
+            py311.relative_fix((subdir / name).resolve())
             .relative_to(self.locate_file('').resolve(), walk_up=True)
             .as_posix()
             for name in text.splitlines()
@@ -1103,15 +1437,24 @@ Wrapper for ``distributions`` to return unique distributions by name.
 """
 
 
-def entry_points(**params) -> EntryPoints:
+def entry_points(roster: PluginRoster | None = None, **params: Any) -> EntryPoints:
     """Return EntryPoint objects for all installed packages.
 
     Pass selection parameters (group or name) to filter the
     result to entry points matching those properties (see
     EntryPoints.select()).
 
-    :return: EntryPoints for all installed packages.
+    Pass a :class:`PluginRoster` as ``roster`` to read only the roster's
+    currently ``ready`` declarations instead of scanning the environment;
+    the remaining keyword parameters filter those entry points using the
+    same matching rules. Entry points returned for a roster carry an
+    admission guard and raise :class:`RuntimeError` from
+    :meth:`EntryPoint.load` once a roster reload retires or changes them.
+
+    :return: EntryPoints for all installed packages (or the roster).
     """
+    if roster is not None:
+        return roster._entry_points(**params)
     eps = itertools.chain.from_iterable(
         dist.entry_points for dist in _unique(distributions())
     )

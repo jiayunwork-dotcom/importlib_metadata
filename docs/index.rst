@@ -19,6 +19,7 @@ for ``importlib.metadata``.
 
    api
    audit
+   roster
    migration
    history
 
