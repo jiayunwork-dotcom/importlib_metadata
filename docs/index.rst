@@ -19,6 +19,7 @@ for ``importlib.metadata``.
 
    api
    audit
+   impact
    migration
    history
 

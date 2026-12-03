@@ -481,16 +481,44 @@ class Distribution(metaclass=abc.ABCMeta):
         Pass a ``context`` or pass keyword arguments for constructing
         a context.
 
+        Pass ``effective=True`` together with an ordered ``path`` list to
+        keep only the effective copy of each distribution: for every
+        normalized name, the copy found in the earliest directory wins.
+        The path list must be non-empty and name only existing, distinct
+        directories; multiple copies of one distribution in a single
+        directory raise ``ValueError``.
+
         :context: A ``DistributionFinder.Context`` object.
         :return: Iterable of Distribution objects for packages matching
           the context.
         """
+        effective = kwargs.pop('effective', False)
         if context and kwargs:
             raise ValueError("cannot accept context and kwargs")
         context = context or DistributionFinder.Context(**kwargs)
+        if effective:
+            return cls._discover_effective(context)
         return itertools.chain.from_iterable(
             resolver(context) for resolver in cls._discover_resolvers()
         )
+
+    @classmethod
+    def _discover_effective(cls, context) -> Iterable[Distribution]:
+        winners: dict[str, Distribution] = {}
+        for path in _directory_list(context.path):
+            sub_context = DistributionFinder.Context(
+                **{**vars(context), 'path': [path]}
+            )
+            seen_here = set()
+            for dist in cls.discover(context=sub_context):
+                key = _dist_canonical_name(dist)
+                if key in seen_here:
+                    raise ValueError(
+                        f'multiple distributions named {key!r} in {path!r}'
+                    )
+                seen_here.add(key)
+                winners.setdefault(key, dist)
+        return iter(winners.values())
 
     @staticmethod
     def _prefer_valid(dists: Iterable[Distribution]) -> Iterable[Distribution]:
@@ -731,6 +759,61 @@ class Distribution(metaclass=abc.ABCMeta):
             self.read_text(filename),
             object_hook=lambda data: types.SimpleNamespace(**data),
         )
+
+
+def _canonicalize_name(name: str) -> str:
+    """
+    Normalize a distribution name for effective discovery and impact
+    analysis: lowercased, with runs of dashes, underscores and dots
+    collapsed to a single dash (PEP 503 style).
+
+    >>> _canonicalize_name('Sample__Pkg-name.foo')
+    'sample-pkg-name-foo'
+    """
+    return re.sub(r'[-_.]+', '-', name).lower()
+
+
+def _directory_list(paths) -> list:
+    """
+    Validate *paths* as a non-empty ordered list of distinct, existing
+    directories and return it as a list.
+
+    >>> _directory_list([])
+    Traceback (most recent call last):
+    ...
+    ValueError: paths must be a non-empty sequence of directories
+    >>> _directory_list('one-dir')
+    Traceback (most recent call last):
+    ...
+    ValueError: paths must be a non-empty sequence of directories
+    """
+    if isinstance(paths, (str, bytes)):
+        raise ValueError('paths must be a non-empty sequence of directories')
+    try:
+        items = [os.fspath(path) for path in paths]
+    except TypeError as exc:
+        raise ValueError(
+            'paths must be a non-empty sequence of directories'
+        ) from exc
+    if not items:
+        raise ValueError('paths must be a non-empty sequence of directories')
+    seen = set()
+    for item in items:
+        if not os.path.isdir(item):
+            raise ValueError(f'not an existing directory: {item!r}')
+        resolved = os.path.realpath(item)
+        if resolved in seen:
+            raise ValueError(f'duplicate directory: {item!r}')
+        seen.add(resolved)
+    return items
+
+
+def _dist_canonical_name(dist) -> str:
+    metadata = dist.metadata
+    name = metadata['Name'] if metadata is not None else None
+    if not name:
+        raise ValueError('distribution metadata does not provide a Name')
+    return _canonicalize_name(name)
 
 
 class DistributionFinder(MetaPathFinder):
